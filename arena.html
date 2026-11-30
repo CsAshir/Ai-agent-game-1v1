@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Squad Arena</title>
+<style>
+  body { margin:0; font-family: Consolas, monospace; background:#12161c; color:#e6e6e6; }
+  #wrap { display:flex; gap:16px; padding:16px; flex-wrap:wrap; }
+  canvas { background:#1d242e; border:2px solid #3b4757; }
+  #side { width:300px; font-size:13px; }
+  #log { white-space:pre-wrap; background:#0c0f13; border:1px solid #3b4757; padding:8px; height:330px; overflow:auto; }
+  button { font-family:inherit; padding:6px 10px; margin:0 4px 8px 0; cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="800" height="600"></canvas>
+  <div id="side">
+    <h2 style="margin:0 0 8px">Squad Arena</h2>
+    <div id="cfg"></div>
+    <div id="status" style="margin:8px 0">ready</div>
+    <button id="start">Start</button><button id="pause">Pause</button>
+    <div id="log"></div>
+  </div>
+</div>
+<script>
+"use strict";
+// Squad Arena: a small browser game for Lab 10. Blue squad = your Python agents, red = scripted bots.
+// URL options: ?team=solo&seed=1&matches=1&fast=0&loss=0&human=0
+const Q = new URLSearchParams(location.search);
+const CFG = {
+  team: Q.get("team") || "solo",
+  seed: +(Q.get("seed") || 1),
+  matches: +(Q.get("matches") || 1),
+  fast: Q.get("fast") === "1",
+  loss: +(Q.get("loss") || 0),
+  human: Q.get("human") === "1",
+};
+const W = 800, H = 600, CELL = 20, MAX_TICKS = 600;
+const WALLS = [[180,100,40,150],[180,380,40,130],[380,220,40,160],[570,90,40,140],[570,360,40,150],[320,70,160,30],[320,500,160,30]];
+const ctx = document.getElementById("c").getContext("2d");
+let rng, units, tick, shots, running = false, paused = false;
+
+function mulberry32(a) {                     // small seeded random generator
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const inWall = (x, y, pad) => x < pad || y < pad || x > W - pad || y > H - pad ||
+  WALLS.some(([wx, wy, ww, wh]) => x > wx - pad && x < wx + ww + pad && y > wy - pad && y < wy + wh + pad);
+function lineOfSight(a, b) {
+  const n = Math.ceil(dist(a, b) / 6);
+  for (let i = 1; i < n; i++) {
+    const x = a.x + (b.x - a.x) * i / n, y = a.y + (b.y - a.y) * i / n;
+    if (WALLS.some(([wx, wy, ww, wh]) => x > wx && x < wx + ww && y > wy && y < wy + wh)) return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------- path finding (breadth-first on a grid)
+const GW = W / CELL, GH = H / CELL;
+const BLOCKED = [];
+for (let gy = 0; gy < GH; gy++) for (let gx = 0; gx < GW; gx++)
+  BLOCKED.push(inWall(gx * CELL + CELL / 2, gy * CELL + CELL / 2, 8));
+const fields = new Map();
+function distanceField(goal) {
+  if (fields.has(goal)) return fields.get(goal);
+  const d = new Int32Array(GW * GH).fill(1e9);
+  d[goal] = 0;
+  const q = [goal];
+  for (let i = 0; i < q.length; i++) {
+    const c = q[i], cx = c % GW, cy = (c / GW) | 0;
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const x = cx + dx, y = cy + dy, n = y * GW + x;
+      if (x < 0 || y < 0 || x >= GW || y >= GH || BLOCKED[n] || d[n] <= d[c] + 1) continue;
+      d[n] = d[c] + 1; q.push(n);
+    }
+  }
+  fields.set(goal, d);
+  return d;
+}
+function cellOf(x, y) {
+  const gx = Math.max(0, Math.min(GW - 1, (x / CELL) | 0)), gy = Math.max(0, Math.min(GH - 1, (y / CELL) | 0));
+  return gy * GW + gx;
+}
+function moveToward(u, tx, ty, speed) {
+  tx = Math.max(12, Math.min(W - 12, tx)); ty = Math.max(12, Math.min(H - 12, ty));
+  const field = distanceField(cellOf(tx, ty));
+  const here = cellOf(u.x, u.y), hx = here % GW, hy = (here / GW) | 0;
+  let best = here;
+  for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]]) {
+    const x = hx + dx, y = hy + dy, n = y * GW + x;
+    if (x >= 0 && y >= 0 && x < GW && y < GH && !BLOCKED[n] && field[n] < field[best]) best = n;
+  }
+  let gx = tx, gy = ty;
+  if (best !== here && field[here] > 1) { gx = (best % GW) * CELL + CELL / 2; gy = ((best / GW) | 0) * CELL + CELL / 2; }
+  const d = Math.hypot(gx - u.x, gy - u.y);
+  if (d < 1) return;
+  const step = Math.min(speed, d), nx = u.x + (gx - u.x) / d * step, ny = u.y + (gy - u.y) / d * step;
+  if (!inWall(nx, ny, 6)) { u.x = nx; u.y = ny; }
+  else if (!inWall(nx, u.y, 6)) u.x = nx;
+  else if (!inWall(u.x, ny, 6)) u.y = ny;
+  u.face = Math.atan2(gy - u.y, gx - u.x);
+}
+
+// ---------------------------------------------------------------- units and rules
+const ROLE = {
+  none:       { vision: 210, range: 190, speed: 3.2, damage: 16, cooldown: 9 },
+  spotter:    { vision: 380, range: 245, speed: 3.6, damage: 12, cooldown: 9 },
+  suppressor: { vision: 210, range: 220, speed: 2.8, damage: 14, cooldown: 5 },
+  flanker:    { vision: 210, range: 170, speed: 4.6, damage: 20, cooldown: 9 },
+};
+function makeUnit(id, team, x, y) {
+  return { id, team, x, y, hp: team === "blue" ? 100 : 72, alive: true, role: "none", face: team === "blue" ? 0 : Math.PI,
+           cooldown: 0, suppressed: 0, roleLock: 0, patrol: 0 };
+}
+function reset(seed) {
+  rng = mulberry32(seed);
+  tick = 0;
+  shots = [];
+  units = [];
+
+  // Human player
+  units.push(makeUnit("a", "blue", 100, 300));
+
+  // Python AI opponent
+  units.push(makeUnit("r1", "red", 700, 300));
+}
+const alive = team => units.filter(u => u.alive && u.team === team);
+function visibleEnemies(u) {
+  return units.filter(e => e.alive && e.team !== u.team && dist(u, e) <= ROLE[u.role].vision && lineOfSight(u, e));
+}
+function observation(u) {
+  return { id: u.id, x: Math.round(u.x), y: Math.round(u.y), hp: u.hp, role: u.role, ready: u.cooldown === 0,
+           suppressed: u.suppressed > 0,
+           visible: visibleEnemies(u).map(e => ({ id: e.id, x: Math.round(e.x), y: Math.round(e.y), hp: e.hp,
+                                                  face: +e.face.toFixed(2) })) };
+}
+function tryShoot(u, target) {
+  const r = ROLE[u.role];
+  if (!target || !target.alive || u.cooldown > 0) return;
+  const d = dist(u, target);
+  if (d > r.range || !lineOfSight(u, target)) return;
+  u.cooldown = r.cooldown;
+  u.face = Math.atan2(target.y - u.y, target.x - u.x);
+  let p = 0.65 - 0.35 * (d / r.range);
+  if (u.suppressed > 0) p *= 0.45;
+  // flanking: the target is looking away from the shooter
+  let angle = Math.abs(Math.atan2(u.y - target.y, u.x - target.x) - target.face);
+  if (angle > Math.PI) angle = 2 * Math.PI - angle;
+  const flank = angle > 1.75;
+  const hit = rng() < p;
+  // marking: damage rises when a living blue spotter can see the target
+  const marked = u.team === "blue" && units.some(s => s.alive && s.team === "blue" && s.role === "spotter" &&
+    dist(s, target) <= ROLE.spotter.vision && lineOfSight(s, target));
+  if (hit) target.hp -= r.damage * (flank ? 2 : 1) * (marked ? 1.6 : 1);
+  if (u.role === "suppressor") target.suppressed = 14;
+  shots.push({ a: [u.x, u.y], b: [target.x, target.y], hit, team: u.team });
+  if (target.hp <= 0) { target.hp = 0; target.alive = false; }
+}
+const PATROL = [[500,300],[480,150],[640,300],[480,450]];
+function redBot(u) {
+  const seen = visibleEnemies(u).sort((a, b) => dist(u, a) - dist(u, b));
+  if (seen.length) {
+    const t = seen[0];
+    u.face = Math.atan2(t.y - u.y, t.x - u.x);
+    if (dist(u, t) > 150) { const f = u.face; moveToward(u, t.x, t.y, 1.6); u.face = f; }
+    tryShoot(u, t);
+  } else {
+    const [px, py] = PATROL[(u.patrol + +u.id[1]) % PATROL.length];
+    if (Math.hypot(px - u.x, py - u.y) < 30 || tick % 120 === 0) u.patrol++;
+    moveToward(u, px, py, 1.6);
+  }
+}
+function applyAgent(u, act) {
+  if (!act || !u.alive) return;
+
+  const target = units.find(
+    e => e.id === act.shoot &&
+         e.team !== u.team &&
+         e.alive
+  );
+
+  if (Array.isArray(act.goto)) {
+    moveToward(
+      u,
+      +act.goto[0],
+      +act.goto[1],
+      ROLE[u.role].speed
+    );
+  }
+
+  tryShoot(u, target);
+}
+
+function worldStep(actions) {
+  shots = [];
+
+  // Update cooldowns and suppression
+  for (const u of units) {
+    if (u.cooldown) u.cooldown--;
+    if (u.suppressed) u.suppressed--;
+    if (u.roleLock) u.roleLock--;
+  }
+
+  // Only two characters: Human and Python AI
+  for (const u of units) {
+    if (!u.alive) continue;
+
+    if (u.id === "a") {
+      humanControl(u);
+    }
+    else if (u.id === "r1") {
+      applyAgent(u, actions["b"]);
+    }
+  }
+
+  tick++;
+}
+
+function outcome() {
+  if (!alive("red").length) return "win";
+  if (!alive("blue").length) return "loss";
+  if (tick >= MAX_TICKS) return "draw";
+  return null;
+}
+
+// ---------------------------------------------------------------- optional human player (unit a)
+const keys = new Set(); let mouse = { x: 0, y: 0, down: false };
+addEventListener("keydown", e => keys.add(e.key.toLowerCase()));
+addEventListener("keyup", e => keys.delete(e.key.toLowerCase()));
+const cv = ctx.canvas;
+cv.addEventListener("mousemove", e => { mouse.x = e.offsetX; mouse.y = e.offsetY; });
+cv.addEventListener("mousedown", () => mouse.down = true);
+addEventListener("mouseup", () => mouse.down = false);
+function humanControl(u) {
+  const dx = (keys.has("d") ? 1 : 0) - (keys.has("a") ? 1 : 0), dy = (keys.has("s") ? 1 : 0) - (keys.has("w") ? 1 : 0);
+  if (dx || dy) {
+    const nx = u.x + dx * 3.6, ny = u.y + dy * 3.6;
+    if (!inWall(nx, u.y, 6)) u.x = nx;
+    if (!inWall(u.x, ny, 6)) u.y = ny;
+    u.face = Math.atan2(dy, dx);
+  }
+  if (mouse.down) {
+    const t = alive("red").sort((a, b) => dist(a, mouse) - dist(b, mouse))[0];
+    tryShoot(u, t);
+  }
+}
+
+
+
+
+
+// ---------------------------------------------------------------- SVG characters
+
+
+function createSoldierSVG(teamColor, darkColor, accentColor) {
+  const isIronMan = teamColor === "#2589d8" || teamColor === "#3fa7ff";
+
+  const svg = isIronMan ? `
+  <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+
+    <!-- Shadow -->
+    <ellipse cx="32" cy="37" rx="23" ry="18" fill="#000" opacity=".35"/>
+
+    <!-- Legs -->
+    <path d="M18 37 L29 39 L26 53 L15 53 Z" fill="#a51e20" stroke="#f5c342" stroke-width="2"/>
+    <path d="M35 39 L46 37 L49 53 L38 53 Z" fill="#a51e20" stroke="#f5c342" stroke-width="2"/>
+
+    <!-- Boots -->
+    <rect x="13" y="49" width="15" height="6" rx="2" fill="#e3ae35"/>
+    <rect x="37" y="49" width="15" height="6" rx="2" fill="#e3ae35"/>
+
+    <!-- Body -->
+    <path d="M18 21 L45 21 L49 39 L32 45 L15 39 Z"
+      fill="#c62828" stroke="#f5c342" stroke-width="2.5"/>
+
+    <!-- Chest armor -->
+    <path d="M25 23 L39 23 L42 37 L22 37 Z" fill="#e5ad32"/>
+    <circle cx="32" cy="31" r="7" fill="#8ef5ff" stroke="#fff" stroke-width="2"/>
+    <circle cx="32" cy="31" r="3" fill="#fff"/>
+
+    <!-- Arms -->
+    <path d="M18 23 L9 28 L13 40 L22 36 Z" fill="#c62828" stroke="#f5c342" stroke-width="2"/>
+    <path d="M46 23 L55 28 L51 40 L42 36 Z" fill="#c62828" stroke="#f5c342" stroke-width="2"/>
+
+    <!-- Repulsors -->
+    <circle cx="12" cy="39" r="4" fill="#a5f5ff" stroke="#fff"/>
+    <circle cx="52" cy="39" r="4" fill="#a5f5ff" stroke="#fff"/>
+
+    <!-- Helmet -->
+    <path d="M21 15 Q21 5 32 5 Q43 5 43 15 L40 24 L24 24 Z"
+      fill="#c62828" stroke="#f5c342" stroke-width="2"/>
+
+    <!-- Face plate -->
+    <path d="M24 14 L40 14 L38 22 L26 22 Z" fill="#f5c342"/>
+    <path d="M24 13 L30 14 L28 17 L23 16 Z M34 14 L40 13 L41 16 L36 17 Z"
+      fill="#9ff5ff"/>
+
+    <!-- Helmet center -->
+    <path d="M29 7 L35 7 L34 11 L30 11 Z" fill="#ffe18a"/>
+
+  </svg>` : `
+  <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+
+    <!-- Shadow -->
+    <ellipse cx="32" cy="38" rx="24" ry="18" fill="#000" opacity=".35"/>
+
+    <!-- Legs -->
+    <path d="M19 37 L30 39 L27 53 L16 53 Z" fill="#54ae3e" stroke="#245d20" stroke-width="2"/>
+    <path d="M35 39 L46 37 L49 53 L38 53 Z" fill="#54ae3e" stroke="#245d20" stroke-width="2"/>
+
+    <!-- Purple shorts -->
+    <path d="M16 35 L48 35 L47 45 L17 45 Z" fill="#592c83" stroke="#29183e" stroke-width="2"/>
+
+    <!-- Huge body -->
+    <path d="M13 19 Q18 13 27 18 L32 21 L39 17 Q49 13 52 22
+      L48 38 Q32 47 16 38 Z"
+      fill="#54ae3e" stroke="#245d20" stroke-width="2.5"/>
+
+    <!-- Muscles -->
+    <path d="M19 23 Q26 17 31 25 L30 35 L19 34 Z" fill="#83d75e"/>
+    <path d="M33 25 Q40 17 46 23 L45 34 L34 35 Z" fill="#83d75e"/>
+
+    <!-- Massive arms -->
+    <path d="M16 20 Q5 16 7 32 L11 43 L21 40 L21 26 Z"
+      fill="#54ae3e" stroke="#245d20" stroke-width="2"/>
+    <path d="M48 20 Q59 16 57 32 L53 43 L43 40 L43 26 Z"
+      fill="#54ae3e" stroke="#245d20" stroke-width="2"/>
+
+    <!-- Fists -->
+    <circle cx="11" cy="43" r="7" fill="#54ae3e" stroke="#245d20" stroke-width="2"/>
+    <circle cx="53" cy="43" r="7" fill="#54ae3e" stroke="#245d20" stroke-width="2"/>
+
+    <!-- Head -->
+    <path d="M21 9 L43 9 L44 19 L39 26 L25 26 L20 19 Z"
+      fill="#54ae3e" stroke="#245d20" stroke-width="2"/>
+
+    <!-- Hair -->
+    <path d="M20 12 L17 4 L25 8 L29 2 L34 7 L42 3 L46 13 L39 10 L25 11 Z"
+      fill="#29252a"/>
+
+    <!-- Angry face -->
+    <path d="M23 15 L30 16 L28 19 L22 18 Z M34 16 L41 15 L42 18 L36 19 Z"
+      fill="#fff"/>
+    <path d="M25 14 L30 15 M34 15 L40 14"
+      stroke="#222" stroke-width="2"/>
+    <path d="M28 22 L36 22 L32 25 Z" fill="#244d20"/>
+
+  </svg>`;
+
+  const img = new Image();
+  img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+  return img;
+}
+
+
+const blueSoldier = createSoldierSVG("#2589d8", "#16456e", "#7ed0ff");
+const redSoldier = createSoldierSVG("#d94141", "#711f27", "#ffaaaa");
+
+
+
+
+
+
+// ---------------------------------------------------------------- drawing
+function draw(banner) {
+  ctx.fillStyle = "#1d242e"; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#4a5668";
+  for (const w of WALLS) ctx.fillRect(...w);
+  for (const s of shots) {
+    ctx.strokeStyle = s.hit ? "#ffd54a" : "#6d7686";
+    ctx.beginPath(); ctx.moveTo(...s.a); ctx.lineTo(...s.b); ctx.stroke();
+  }
+  
+  for (const u of units) {
+    ctx.globalAlpha = u.alive ? 1 : 0.25;
+
+    // Select team character
+    const sprite = u.team === "blue" ? blueSoldier : redSoldier;
+
+    // Draw character with facing direction
+    if (sprite.complete && sprite.naturalWidth > 0) {
+      ctx.save();
+      ctx.translate(u.x, u.y);
+      ctx.rotate(u.face);
+      ctx.drawImage(sprite, -24, -24, 48, 48);
+      ctx.restore();
+    }
+
+    // Health bar background
+    ctx.fillStyle = "#222";
+    ctx.fillRect(u.x - 17, u.y - 29, 34, 5);
+
+    // Health bar
+    ctx.fillStyle = u.team === "blue" ? "#42bfff" : "#ff5555";
+    ctx.fillRect(u.x - 17, u.y - 29, 34 * u.hp / 100, 5);
+
+    // Character name
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 11px Consolas";
+    ctx.textAlign = "center";
+    ctx.fillText(
+      (u.team === "blue" ? "PLAYER" : "PYTHON AI") +
+      (u.suppressed ? " !" : ""),
+      u.x,
+      u.y + 34
+    );
+
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.fillStyle = "#fff"; ctx.font = "14px Consolas";
+  ctx.fillText(`tick ${tick}   blue ${alive("blue").length}   red ${alive("red").length}`, 10, 20);
+  if (banner) { ctx.font = "34px Consolas"; ctx.fillText(banner, 290, 40); }
+}
+
+// ---------------------------------------------------------------- talking to the Python squad
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", body: JSON.stringify(body) });
+  if (!r.ok) throw new Error(path + " -> " + r.status + " " + await r.text());
+  return r.json();
+}
+const logBox = document.getElementById("log");
+const say = line => { logBox.textContent += line + "\n"; logBox.scrollTop = 1e9; };
+const setStatus = s => document.getElementById("status").textContent = s;
+
+
+async function playMatch(index) {
+  const seed = CFG.seed + index;
+
+  reset(seed);
+
+  await post("/reset", {
+    team: CFG.team,
+    seed,
+    loss: CFG.loss,
+    first: true
+  });
+
+  let result = null;
+
+  while (!(result = outcome())) {
+    while (paused) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+
+    // Find the Python AI opponent
+    const opponent = units.find(
+      u => u.id === "r1" && u.alive
+    );
+
+    // Send AI observation to Python server
+    const agents = opponent
+      ? [{ ...observation(opponent), id: "b" }]
+      : [];
+
+    const reply = await post("/step", {
+      tick,
+      agents
+    });
+
+    // Apply Python AI actions
+    worldStep(reply.actions);
+
+    if (!CFG.fast) {
+      draw();
+      await new Promise(r => setTimeout(r, 40));
+    }
+  }
+
+  draw(result.toUpperCase());
+
+  return {
+    seed,
+    result,
+    ticks: tick,
+    blue_alive: alive("blue").length,
+    red_alive: alive("red").length
+  };
+}
+
+async function run() {
+  if (running) return;
+  running = true;
+  const rows = [];
+  try {
+    for (let i = 0; i < CFG.matches; i++) {
+      setStatus(`match ${i + 1}/${CFG.matches}`);
+      const row = await playMatch(i);
+      rows.push(row);
+      if (CFG.matches <= 12) say(`seed ${row.seed}: ${row.result} in ${row.ticks} ticks, blue ${row.blue_alive} red ${row.red_alive}`);
+    }
+    const summary = await post("/result", { team: CFG.team, loss: CFG.loss, first_seed: CFG.seed, rows });
+    say(summary.text);
+    setStatus("done");
+  } catch (err) { setStatus("error"); say(String(err)); }
+  running = false;
+}
+document.getElementById("cfg").textContent =
+  `team=${CFG.team} seed=${CFG.seed} matches=${CFG.matches} loss=${CFG.loss}` + (CFG.human ? " human=a" : "");
+document.getElementById("start").onclick = run;
+document.getElementById("pause").onclick = () => paused = !paused;
+reset(CFG.seed); draw();
+if (Q.get("auto") === "1") run();
+</script>
+</body>
+</html

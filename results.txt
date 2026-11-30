@@ -1,0 +1,15 @@
+team=solo loss=0 matches=1 | wins 0 (0%) losses 1 draws 0 | avg blue alive 0.00 | avg ticks 250 | messages per match 0
+team=solo loss=0 matches=1 | wins 0 (0%) losses 1 draws 0 | avg blue alive 0.00 | avg ticks 250 | messages per match 0
+team=solo loss=0 matches=1 | wins 0 (0%) losses 1 draws 0 | avg blue alive 0.00 | avg ticks 250 | messages per match 0
+team=comms loss=0 matches=1 | wins 0 (0%) losses 1 draws 0 | avg blue alive 0.00 | avg ticks 199 | messages per match 0
+team=solo loss=0 matches=1 | wins 1 (100%) losses 0 draws 0 | avg blue alive 3.00 | avg ticks 242 | messages per match 0
+team=comms loss=0.6 matches=1 | wins 1 (100%) losses 0 draws 0 | avg blue alive 3.00 | avg ticks 242 | messages per match 0
+team=comms loss=0.6 matches=1 | wins 1 (100%) losses 0 draws 0 | avg blue alive 3.00 | avg ticks 242 | messages per match 0
+team=comms loss=0.6 matches=1 | wins 1 (100%) losses 0 draws 0 | avg blue alive 3.00 | avg ticks 242 | messages per match 0
+team=solo loss=0 matches=1 | wins 1 (100%) losses 0 draws 0 | avg blue alive 1.00 | avg ticks 212 | messages per match 0
+team=solo loss=0 matches=1 | wins 0 (0%) losses 1 draws 0 | avg blue alive 0.00 | avg ticks 329 | messages per match 0
+team=solo loss=0 matches=1 | wins 1 (100%) losses 0 draws 0 | avg blue alive 1.00 | avg ticks 214 | messages per match 0
+team=solo loss=0 matches=1 | wins 1 (100%) losses 0 draws 0 | avg blue alive 1.00 | avg ticks 191 | messages per match 0
+team=solo loss=0 matches=1 | wins 1 (100%) losses 0 draws 0 | avg blue alive 1.00 | avg ticks 177 | messages per match 0
+team=solo loss=0 matches=1 | wins 0 (0%) losses 1 draws 0 | avg blue alive 0.00 | avg ticks 243 | messages per match 0
+team=solo loss=0 matches=1 | wins 1 (100%) losses 0 draws 0 | avg blue alive 1.00 | avg ticks 191 | messages per match 0
